@@ -1,0 +1,136 @@
+diff --git a/mtkclient/Library/DA/xmlflash/xml_lib.py b/mtkclient/Library/DA/xmlflash/xml_lib.py
+index 2ec4376..f116eb5 100755
+--- a/mtkclient/Library/DA/xmlflash/xml_lib.py
++++ b/mtkclient/Library/DA/xmlflash/xml_lib.py
+@@ -4,6 +4,7 @@
+ import logging
+ import os
+ import sys
++import time
+ from struct import pack, unpack
+ from queue import Queue
+ from threading import Thread
+@@ -109,22 +110,49 @@ class DAXML(metaclass=LogBase):
+         self.carbonara = Carbonara(self.mtk, loglevel)
+         self.xmlft = XmlFlashExt(self.mtk, self, loglevel)
+ 
++    def _read_exact(self, length: int, timeout: float = 5.0) -> Optional[bytes]:
++        # Serial transport returns instantly with b"" if no bytes are buffered yet,
++        # so wait/retry until the full header/payload arrives (DA needs time after jump).
++        data = bytearray()
++        deadline = time.monotonic() + timeout
++        while len(data) < length:
++            part = self.usbread(length - len(data))
++            if part:
++                data.extend(part)
++                continue
++            if time.monotonic() >= deadline:
++                break
++            time.sleep(0.01)
++        if len(data) != length:
++            return None
++        return bytes(data)
++
+     def xread(self) -> Tuple[int,int]:
+         while True:
+-            hdr = self.usbread()
+-            if len(hdr) not in [12,16]:
+-                self.error("xread: Wrong length")
++            hdr = self._read_exact(12)
++            if hdr is None:
++                self.error("xread: Wrong length (no/incomplete header)")
+                 return -1, -1
+             magic = int.from_bytes(hdr[:4],'little')
+             if magic != 0xFEEEEEEF:
+-                self.error("xread: Wrong magic")
++                self.error("xread: Wrong magic " + hdr[:4].hex())
+                 return -1, -1
+             datatype = int.from_bytes(hdr[4:8],'little')
+             length = int.from_bytes(hdr[8:0xC],'little')
+             if datatype == DataType.DT_MESSAGE:
+-                priority = int.from_bytes(hdr[0xC:0x10],'little')
++                prio = self._read_exact(4)
++                if prio is None:
++                    self.error("xread: Wrong length (no message priority)")
++                    return -1, -1
++                priority = int.from_bytes(prio,'little')
++                if length < 4:
++                    self.error("xread: Wrong message length")
++                    return -1, -1
+                 length -= 4
+-                data = self.usbread(length)
++                data = self._read_exact(length)
++                if data is None:
++                    self.error("xread: Wrong length (incomplete message)")
++                    return -1, -1
+                 try:
+                     msg = data.rstrip(b"\x00").decode('utf-8', errors='replace')
+                     self.config.uartlog.append(msg)
+@@ -133,6 +161,9 @@ class DAXML(metaclass=LogBase):
+                     pass
+             elif datatype == DataType.DT_PROTOCOL_FLOW:
+                 return datatype, length
++            else:
++                self.error(f"xread: Unknown datatype {datatype}")
++                return -1, -1
+ 
+     def xsend(self, data, datatype=DataType.DT_PROTOCOL_FLOW, is64bit: bool = False):
+         if isinstance(data, int):
+@@ -861,7 +892,7 @@ class DAXML(metaclass=LogBase):
+         if "item key=" in data:
+             tmp = data[data.find("item key=") + 8:]
+             res = tmp[tmp.find(">") + 1:tmp.find("<")]
+-            return res != "DISABLED"
++            return res.strip().upper() not in ("DISABLED", "DISABLE")
+         else:
+             self.error("Couldn't find item key")
+         return data
+@@ -1031,11 +1062,10 @@ class DAXML(metaclass=LogBase):
+         if display:
+             self.info(f"Formatting addr {hex(addr)} with length {hex(length)}, please standby....")
+             pg.update(length)
+-        self.send_command(self.cmd.cmd_erase_flash(partition=parttype, offset=addr, length=length))
+-        result = self.get_response()
++        result = self.send_command(self.cmd.cmd_erase_flash(partition=parttype, offset=addr, length=length))
+         if display:
+             pg.done()
+-        if result == "OK":
++        if result:
+             if display:
+                 self.info(f"Successsfully formatted addr {hex(addr)} with length {length}.")
+             return True
+diff --git a/mtkclient/Library/Exploit/heapbait.py b/mtkclient/Library/Exploit/heapbait.py
+index 68196a1..5f4e5d5 100755
+--- a/mtkclient/Library/Exploit/heapbait.py
++++ b/mtkclient/Library/Exploit/heapbait.py
+@@ -594,7 +594,7 @@ class Heapbait(Exploitation, metaclass=LogBase):
+                 f"<address>{hex(addr)}</address>",
+             ]
+         }
+-        cmd = self.create_cmd("EXP-PATCH-MEM", content)
++        cmd = self.create_cmd("EXP-CALL-FUNC", content)
+         return cmd
+ 
+     def call_func(self, addr: int):
+@@ -619,13 +619,19 @@ class Heapbait(Exploitation, metaclass=LogBase):
+             da2 = self.mtk.daloader.daconfig.da2
+             sla_off = da2.find(b"DA.SLA\0ENABLED")
+             sla_enabled = sla_off != -1
+-            should_register = b"mot_sec" in da2
++            # Transsion DA only registers standard commands after SLA auth;
++            # since SLA is bypassed, register them manually.
++            should_register = b"mot_sec" in da2 or b"Transsion" in da2
+ 
+             force_return = self.archtools.force_return(bytearray(8 * b"\x00"), 0, 0, thumb=False)
+ 
+             if sla_enabled:
+                 patch = b"DA.SLA\0DISABLE"
+-                self.patch_mem(sla_off, patch)
++                sla_addr = self.archtools.offset_to_va(sla_off)
++                if sla_addr is None:
++                    sla_addr = self.mtk.daloader.daconfig.da_loader.region[2].m_start_addr + sla_off
++                if not self.patch_mem(sla_addr, patch):
++                    self.error(f"Failed to patch DA.SLA at {hex(sla_addr)}")
+ 
+             self.patch_mem(patch_params.hash_bind, force_return)
+             self.patch_mem(patch_params.vfy_pol, force_return)

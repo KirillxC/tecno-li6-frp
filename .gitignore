@@ -1,0 +1,14 @@
+# Local mtkclient checkout and virtualenv
+/mtkclient/
+
+# Runtime output (backups, logs, downloaded firmware, DA binaries)
+/work/
+/logs/
+/fw/
+*.bin
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
